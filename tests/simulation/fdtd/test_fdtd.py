@@ -456,6 +456,46 @@ class TestReversibleVsCheckpointedGradient:
                 f"max|grad|={max_abs:.3e}, rel={rel:.3e}"
             )
 
+    @staticmethod
+    def _run_electric_conductivity(method, dtype):
+        obj, arrays, config = _build_slab_scene(dtype=dtype, material=_LOSSY_MATERIAL)
+        arrays, config = _attach_gradient(arrays, config, obj, method=method)
+        assert arrays.electric_conductivity is not None
+
+        def loss_fn(electric_conductivity):
+            arr = ArrayContainer(
+                fields=FieldState(
+                    E=arrays.fields.E,
+                    H=arrays.fields.H,
+                    psi_E=arrays.fields.psi_E,
+                    psi_H=arrays.fields.psi_H,
+                ),
+                inv_permittivities=arrays.inv_permittivities,
+                inv_permeabilities=arrays.inv_permeabilities,
+                detector_states=arrays.detector_states,
+                recording_state=arrays.recording_state,
+                electric_conductivity=electric_conductivity,
+                magnetic_conductivity=arrays.magnetic_conductivity,
+            )
+            fdtd_impl = reversible_fdtd if method == "reversible" else checkpointed_fdtd
+            _, out = fdtd_impl(arr, obj, config, jax.random.PRNGKey(99), show_progress=False)
+            return jnp.sum(jnp.real(out.fields.E) ** 2)
+
+        return jax.value_and_grad(loss_fn)(arrays.electric_conductivity)
+
+    def test_gradients_agree_electric_conductivity_float64(self):
+        with _x64_enabled():
+            loss_rev, grad_rev = self._run_electric_conductivity(method="reversible", dtype=jnp.float64)
+            loss_chk, grad_chk = self._run_electric_conductivity(method="checkpointed", dtype=jnp.float64)
+            assert jnp.isfinite(loss_rev) and jnp.isfinite(loss_chk)
+            assert jnp.allclose(loss_rev, loss_chk, rtol=1e-9, atol=1e-12)
+            max_abs = float(jnp.max(jnp.abs(grad_rev) + jnp.abs(grad_chk)))
+            max_diff = float(jnp.max(jnp.abs(grad_rev - grad_chk)))
+            rel = max_diff / (max_abs + 1e-30)
+            assert rel < 1e-5, (
+                f"conductivity gradient mismatch: max|Δ|={max_diff:.3e}, max|grad|={max_abs:.3e}, rel={rel:.3e}"
+            )
+
     def test_gradients_agree_inv_permeabilities_magnetic_lossy_float64(self):
         """Cross-validate gradient w.r.t. inv_permeabilities in a slab with
         magnetic_conductivity=1e2. The magnetic-loss branch of update_H is

@@ -183,6 +183,8 @@ def reversible_fdtd(
         inv_permeabilities: jax.Array,
         detector_states: dict[str, DetectorState],
         recording_state: RecordingState | None,
+        electric_conductivity: jax.Array | None,
+        magnetic_conductivity: jax.Array | None,
     ):
         arr = ArrayContainer(
             fields=FieldState(
@@ -195,8 +197,8 @@ def reversible_fdtd(
             inv_permeabilities=inv_permeabilities,
             detector_states=detector_states,
             recording_state=recording_state,
-            electric_conductivity=arrays.electric_conductivity,
-            magnetic_conductivity=arrays.magnetic_conductivity,
+            electric_conductivity=electric_conductivity,
+            magnetic_conductivity=magnetic_conductivity,
             initial_inv_permittivities=arrays.initial_inv_permittivities,
         )
         state = reversible_fdtd_base(arr)
@@ -212,10 +214,43 @@ def reversible_fdtd(
             state[1].recording_state,
         )
 
+    def differentiable_forward_step(
+        time_step,
+        E,
+        H,
+        psi_E,
+        psi_H,
+        inv_permittivities,
+        inv_permeabilities,
+        detector_states,
+        recording_state,
+        electric_conductivity,
+        magnetic_conductivity,
+    ):
+        return forward_single_args_wrapper(
+            time_step,
+            E,
+            H,
+            psi_E,
+            psi_H,
+            inv_permittivities,
+            inv_permeabilities,
+            detector_states,
+            recording_state,
+            config=config,
+            objects=objects,
+            key=key,
+            record_detectors=True,
+            record_boundaries=False,
+            simulate_boundaries=True,
+            electric_conductivity=electric_conductivity,
+            magnetic_conductivity=magnetic_conductivity,
+        )
+
     def body_fn(
         sr_tuple,
     ):
-        state, cot = sr_tuple
+        state, cot, electric_conductivity_cot, magnetic_conductivity_cot = sr_tuple
         state = backward(
             state=state,
             config=config,
@@ -225,17 +260,7 @@ def reversible_fdtd(
             reset_fields=False,
         )
         _, update_vjp = jax.vjp(
-            partial(
-                forward_single_args_wrapper,
-                config=config,
-                objects=objects,
-                key=key,
-                record_detectors=True,
-                record_boundaries=False,
-                simulate_boundaries=True,
-                electric_conductivity=arrays.electric_conductivity,
-                magnetic_conductivity=arrays.magnetic_conductivity,
-            ),
+            differentiable_forward_step,
             state[0],
             state[1].fields.E,
             state[1].fields.H,
@@ -245,17 +270,24 @@ def reversible_fdtd(
             state[1].inv_permeabilities,
             state[1].detector_states,
             state[1].recording_state,
+            state[1].electric_conductivity,
+            state[1].magnetic_conductivity,
         )
 
-        cot = update_vjp(cot)
-        return state, cot
+        step_cot = update_vjp(cot)
+        cot = step_cot[:9]
+        if electric_conductivity_cot is not None:
+            electric_conductivity_cot = electric_conductivity_cot + step_cot[9]
+        if magnetic_conductivity_cot is not None:
+            magnetic_conductivity_cot = magnetic_conductivity_cot + step_cot[10]
+        return state, cot, electric_conductivity_cot, magnetic_conductivity_cot
 
     def cond_fun(
         sr_tuple,
         start_time_step: int,
     ):
-        s_k, r_k = sr_tuple
-        del r_k
+        s_k, r_k, electric_conductivity_cot, magnetic_conductivity_cot = sr_tuple
+        del r_k, electric_conductivity_cot, magnetic_conductivity_cot
         time_step = s_k[0]
         return time_step >= start_time_step
 
@@ -263,7 +295,7 @@ def reversible_fdtd(
         residual,
         cot,
     ):
-        primal_out, checkpoints = residual
+        primal_out, checkpoints, electric_conductivity, magnetic_conductivity = residual
         (
             res_time_step,
             res_E,
@@ -287,8 +319,8 @@ def reversible_fdtd(
             inv_permeabilities=res_inv_permeabilities,
             detector_states=res_detector_states,
             recording_state=res_recording_state,
-            electric_conductivity=arrays.electric_conductivity,
-            magnetic_conductivity=arrays.magnetic_conductivity,
+            electric_conductivity=electric_conductivity,
+            magnetic_conductivity=magnetic_conductivity,
             initial_inv_permittivities=arrays.initial_inv_permittivities,
         )
 
@@ -300,7 +332,7 @@ def reversible_fdtd(
         if checkpoints:
 
             def reverse_body(sr_tuple):
-                state, running_cot = sr_tuple
+                state, running_cot, running_electric_cot, running_magnetic_cot = sr_tuple
                 time_step, arrs = state
                 for ckpt_fields, s_i in zip(checkpoints, checkpoint_times):
                     cur_fields = arrs.fields
@@ -310,15 +342,29 @@ def reversible_fdtd(
                         lambda cf=cur_fields: cf,
                     )
                     arrs = arrs.aset("fields", new_fields)
-                return body_fn(((time_step, arrs), running_cot))
+                return body_fn(
+                    (
+                        (time_step, arrs),
+                        running_cot,
+                        running_electric_cot,
+                        running_magnetic_cot,
+                    )
+                )
 
         else:
             reverse_body = body_fn
 
-        _, cot = eqxi.while_loop(
+        electric_conductivity_cot = None if electric_conductivity is None else jnp.zeros_like(electric_conductivity)
+        magnetic_conductivity_cot = None if magnetic_conductivity is None else jnp.zeros_like(magnetic_conductivity)
+        _, cot, electric_conductivity_cot, magnetic_conductivity_cot = eqxi.while_loop(
             cond_fun=partial(cond_fun, start_time_step=0),
             body_fun=reverse_body,
-            init_val=((res_time_step, s_k), cot),
+            init_val=(
+                (res_time_step, s_k),
+                cot,
+                electric_conductivity_cot,
+                magnetic_conductivity_cot,
+            ),
             kind="lax",
         )
         return (
@@ -330,6 +376,8 @@ def reversible_fdtd(
             cot[6],  #         inv_permeabilities
             None,  # cot[7],   detector_states
             None,  # cot[8],   recording_state
+            electric_conductivity_cot,
+            magnetic_conductivity_cot,
         )
 
     def fdtd_fwd(
@@ -341,6 +389,8 @@ def reversible_fdtd(
         inv_permeabilities: jax.Array,
         detector_states: dict[str, DetectorState],
         recording_state: RecordingState | None,
+        electric_conductivity: jax.Array | None,
+        magnetic_conductivity: jax.Array | None,
     ):
         arr = ArrayContainer(
             fields=FieldState(
@@ -353,8 +403,8 @@ def reversible_fdtd(
             inv_permeabilities=inv_permeabilities,
             detector_states=detector_states,
             recording_state=recording_state,
-            electric_conductivity=arrays.electric_conductivity,
-            magnetic_conductivity=arrays.magnetic_conductivity,
+            electric_conductivity=electric_conductivity,
+            magnetic_conductivity=magnetic_conductivity,
             initial_inv_permittivities=arrays.initial_inv_permittivities,
         )
         s_k, checkpoints = segmented_forward(arr)
@@ -373,7 +423,12 @@ def reversible_fdtd(
         # ``checkpoints`` holds the interior full-field snapshots (empty for a single slice); they
         # are threaded to ``fdtd_bwd`` via the residual so the reverse reconstruction can be reset
         # to the exact field at each boundary.
-        residual = (primal_out, checkpoints)
+        residual = (
+            primal_out,
+            checkpoints,
+            electric_conductivity,
+            magnetic_conductivity,
+        )
         return primal_out, residual
 
     reversible_fdtd_primal.defvjp(fdtd_fwd, fdtd_bwd)
@@ -397,6 +452,8 @@ def reversible_fdtd(
         inv_permeabilities=arrays.inv_permeabilities,
         detector_states=arrays.detector_states,
         recording_state=arrays.recording_state,
+        electric_conductivity=arrays.electric_conductivity,
+        magnetic_conductivity=arrays.magnetic_conductivity,
     )
     _close_pbar()
 

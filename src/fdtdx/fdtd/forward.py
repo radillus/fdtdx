@@ -37,9 +37,9 @@ def forward_single_args_wrapper(
     RecordingState | None,
 ]:
     # Wrapper function that unpacks ArrayContainer into individual arrays for JAX transformations.
-    # ``electric_conductivity`` and ``magnetic_conductivity`` are passed as defaulted kwargs so
-    # callers can closure-capture them via ``functools.partial`` without exposing them as VJP
-    # primals.
+    # ``electric_conductivity`` and ``magnetic_conductivity`` are defaulted for callers that do
+    # not differentiate them. The reversible custom VJP passes them as explicit primals so
+    # density-dependent material loss contributes to the design gradient.
     #
     # This wrapper only serves the reversible gradient path, which rejects dispersive materials
     # (see ``reversible_fdtd``), so the ADE polarization state and coefficient arrays are always
